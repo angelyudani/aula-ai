@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Navbar, { type Mode, type Section } from './components/Navbar'
 import StudentDiagnostic from './pages/StudentDiagnostic'
 import StudentPractice from './pages/StudentPractice'
@@ -8,7 +8,11 @@ import TeacherDashboard from './pages/TeacherDashboard'
 import ProfileAvatar from './components/ProfileAvatar'
 import CustomCursor from './components/CustomCursor'
 import FloatingChatBubble from './components/FloatingChatBubble'
-import { initialPracticeStats, type DiagnosticReport, type PracticeStats } from './types/student'
+import { GameToasts, PlayerHud } from './components/PlayerHud'
+import { type DiagnosticReport, type PlayerState, type PracticeStats } from './types/student'
+import { applyGameEvent, type GameDispatch, type GameToast } from './services/gamification'
+import type { AcademicContext } from './types/api'
+import { loadDiagnosticReport, loadPracticeStats, loadPlayerState, saveDiagnosticReport, savePlayerState, savePracticeStats } from './services/sessionStorage'
 
 export type NavigationRequest = { section: Section; sequence: number }
 type Theme = 'dark' | 'light'
@@ -31,8 +35,32 @@ function App() {
   const [mode, setMode] = useState<Mode>('student')
   const [activeSection, setActiveSection] = useState<Section>('inicio')
   const [navigationRequest, setNavigationRequest] = useState<NavigationRequest>({ section: 'inicio', sequence: 0 })
-  const [diagnosticReport, setDiagnosticReport] = useState<DiagnosticReport | null>(null)
-  const [practiceStats, setPracticeStats] = useState<PracticeStats>(initialPracticeStats)
+  const [diagnosticReport, setDiagnosticReport] = useState<DiagnosticReport | null>(loadDiagnosticReport)
+  const [practiceStats, setPracticeStats] = useState<PracticeStats>(loadPracticeStats)
+  const [player, setPlayer] = useState<PlayerState>(loadPlayerState)
+  const [toasts, setToasts] = useState<GameToast[]>([])
+  const playerRef = useRef(player)
+  const toastSeq = useRef(0)
+
+  const dismissToast = useCallback((id: number) => setToasts((current) => current.filter((toast) => toast.id !== id)), [])
+
+  // Único punto de entrada para XP, racha y medallas: calcula el nuevo estado, lo guarda y encola los toasts.
+  const dispatchGame = useCallback<GameDispatch>((event) => {
+    const result = applyGameEvent(playerRef.current, event)
+    playerRef.current = result.player
+    setPlayer(result.player)
+    if (result.toasts.length > 0) {
+      const created = result.toasts.map((toast) => ({ ...toast, id: (toastSeq.current += 1) }))
+      setToasts((current) => [...current, ...created].slice(-4))
+      created.forEach((toast) => window.setTimeout(() => dismissToast(toast.id), 4800))
+    }
+    return result
+  }, [dismissToast])
+
+  const handleDiagnosticComplete = useCallback((report: DiagnosticReport) => {
+    setDiagnosticReport(report)
+    dispatchGame({ type: 'bonus', xp: 25, label: 'Diagnóstico completado', key: 'diagnostic', badge: 'diagnostic-done' })
+  }, [dispatchGame])
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -52,10 +80,21 @@ function App() {
     }
   }, [profileImage])
 
+  useEffect(() => { saveDiagnosticReport(diagnosticReport) }, [diagnosticReport])
+  useEffect(() => { savePracticeStats(practiceStats) }, [practiceStats])
+  useEffect(() => { savePlayerState(player) }, [player])
+
   const handleNavigate = useCallback((section: Section) => {
     setNavigationRequest((current) => ({ section, sequence: current.sequence + 1 }))
     setActiveSection(section)
   }, [])
+
+  // "Entrenar mi tema más débil": Práctica reinicia en Misión Guiada sobre el tema recomendado.
+  const [trainSignal, setTrainSignal] = useState(0)
+  const handleTrainWeakest = useCallback(() => {
+    setTrainSignal((current) => current + 1)
+    handleNavigate('practica')
+  }, [handleNavigate])
 
   const handleSectionChange = useCallback((section: Section) => {
     setActiveSection(section)
@@ -65,6 +104,17 @@ function App() {
     setMode(nextMode)
     if (nextMode === 'student') setActiveSection('inicio')
   }
+
+  // Contexto académico ANÓNIMO para el tutor: solo sección y temas con menor puntaje (sin nombre, foto ni datos personales).
+  const chatContext = useMemo<AcademicContext>(() => ({
+    section: activeSection,
+    weakTopics: diagnosticReport
+      ? [...diagnosticReport.topics]
+          .sort((a, b) => a.percentage - b.percentage)
+          .slice(0, 2)
+          .map(({ topic, percentage }) => ({ topic, percentage }))
+      : [],
+  }), [activeSection, diagnosticReport])
 
   const sectionTitles: Record<Section, string> = {
     inicio: 'Aprende a tu ritmo',
@@ -79,7 +129,7 @@ function App() {
       <CustomCursor />
       <div className="ambient ambient-top" aria-hidden="true" />
       <div className="ambient ambient-side" aria-hidden="true" />
-      <Navbar mode={mode} activeSection={activeSection} onModeChange={handleModeChange} onNavigate={handleNavigate} profileImage={profileImage} onProfileImageChange={setProfileImage} />
+      <Navbar mode={mode} activeSection={activeSection} onModeChange={handleModeChange} onNavigate={handleNavigate} profileImage={profileImage} onProfileImageChange={setProfileImage} hud={<PlayerHud player={player} />} />
 
       <main className="main-area">
         <header className="topbar">
@@ -111,20 +161,20 @@ function App() {
               <StudentDiagnostic
                 navigationRequest={navigationRequest}
                 onSectionChange={handleSectionChange}
-                onComplete={setDiagnosticReport}
+                onComplete={handleDiagnosticComplete}
                 onStart={() => setDiagnosticReport(null)}
                 onExploreReading={() => handleNavigate('lectura')}
                 profileImage={profileImage}
               />
             </div>
             <div hidden={activeSection !== 'practica'}>
-              <StudentPractice report={diagnosticReport} stats={practiceStats} onStatsChange={setPracticeStats} onNavigate={handleNavigate} />
+              <StudentPractice report={diagnosticReport} stats={practiceStats} player={player} trainSignal={trainSignal} onGame={dispatchGame} onStatsChange={setPracticeStats} onNavigate={handleNavigate} chatContext={chatContext} />
             </div>
             <div hidden={activeSection !== 'progreso'}>
-              <StudentProgress report={diagnosticReport} stats={practiceStats} onNavigate={handleNavigate} />
+              <StudentProgress report={diagnosticReport} stats={practiceStats} player={player} onNavigate={handleNavigate} onTrainWeakest={handleTrainWeakest} />
             </div>
             <div hidden={activeSection !== 'lectura'}>
-              <StudentReading onNavigate={handleNavigate} />
+              <StudentReading onNavigate={handleNavigate} onGame={dispatchGame} />
             </div>
           </>
         ) : (
@@ -137,9 +187,12 @@ function App() {
         </footer>
       </main>
 
+      <GameToasts toasts={toasts} onDismiss={dismissToast} />
+
       <FloatingChatBubble
         role={mode}
         contextHint={mode === 'student' ? sectionTitles[activeSection] : 'Panel Docente'}
+        academicContext={mode === 'student' ? chatContext : undefined}
       />
     </div>
   )

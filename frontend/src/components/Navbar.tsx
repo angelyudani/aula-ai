@@ -11,6 +11,8 @@ type NavbarProps = {
   onNavigate: (section: Section) => void
   profileImage: string | null
   onProfileImageChange: (image: string | null) => void
+  /** HUD de jugador (solo se muestra en modo alumno). */
+  hud?: ReactNode
 }
 
 const navItems: { id: Section; label: string; icon: string }[] = [
@@ -49,7 +51,7 @@ function BrandMark() {
   )
 }
 
-export default function Navbar({ mode, activeSection, onModeChange, onNavigate, profileImage, onProfileImageChange }: NavbarProps) {
+export default function Navbar({ mode, activeSection, onModeChange, onNavigate, profileImage, onProfileImageChange, hud }: NavbarProps) {
   return (
     <aside className="sidebar">
       <a className="brand" href="#inicio" onClick={(event) => { event.preventDefault(); onNavigate('inicio') }} aria-label="AULA AI, ir al inicio">
@@ -84,6 +86,8 @@ export default function Navbar({ mode, activeSection, onModeChange, onNavigate, 
           <small>Resumen del grupo</small>
         </div>
       )}
+
+      {mode === 'student' && hud}
 
       <div className="sidebar-bottom">
         <div className="mode-label">CAMBIAR MODO</div>

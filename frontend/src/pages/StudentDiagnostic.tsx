@@ -246,6 +246,21 @@ function QuizScreen({
         <div className="quiz-total-pill"><span className="quiz-total-icon"><Sparkle /></span><span><strong>{answeredCount}<small> / {questions.length}</small></strong><em>respondidas</em></span></div>
       </div>
 
+      <ol className="explore-map" aria-label="Mapa de exploración: 4 estaciones">
+        {topics.map((topic, stationIndex) => {
+          const topicQuestions = questions.filter((item) => item.topic === topic)
+          const done = topicQuestions.filter((item) => answers[item.id]).length
+          const state = done === topicQuestions.length ? 'is-complete' : topic === question.topic ? 'is-current' : done > 0 ? 'is-started' : ''
+          return (
+            <li key={topic} className={`map-station station-${topic} ${state}`} aria-current={topic === question.topic ? 'step' : undefined}>
+              <span className="map-node" aria-hidden="true">{state === 'is-complete' ? '✓' : stationIndex + 1}</span>
+              <strong>{topicNames[topic]}</strong>
+              <small>{done}/{topicQuestions.length}</small>
+            </li>
+          )
+        })}
+      </ol>
+
       <div className="quiz-layout">
         <aside className="quiz-aside">
           <div className="progress-card glass-panel">

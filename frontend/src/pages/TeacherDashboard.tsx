@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { teacherDemoStudent, teacherMockStudents, type TeacherStudent } from '../data/teacherMockData'
-import { getTeacherSummary } from '../services/api'
+import { getTeacherSummary, sendChatMessage } from '../services/api'
 import type { TeacherSummaryResponse } from '../types/api'
 import { topicLabels, type StudentTopic } from '../types/student'
 
@@ -13,8 +13,6 @@ type DidacticGuide = {
   concreteMaterial: string
   reflectionPrompt: string
 }
-
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:3000'
 
 const topicOrder: StudentTopic[] = ['suma', 'resta', 'multiplicacion', 'fracciones']
 
@@ -180,21 +178,13 @@ export default function TeacherDashboard() {
     setAiGuideResponse(null)
 
     try {
-      const response = await fetch(`${API_BASE}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: finalPrompt,
-          role: 'teacher',
-          language: 'es',
-          context: `Grupo 2° A · Tema seleccionado: ${topicLabels[guideTopic]} · ${studentsAtRisk.length} alumnos requieren apoyo`,
-        }),
+      const data = await sendChatMessage({
+        message: finalPrompt,
+        role: 'teacher',
+        language: 'es',
+        context: `Grupo 2° A · Tema seleccionado: ${topicLabels[guideTopic]} · ${studentsAtRisk.length} alumnos requieren apoyo`,
       })
-      const data = await response.json()
-      setAiGuideResponse({
-        text: data.reply || 'No se pudo generar la adaptación didáctica.',
-        blocked: Boolean(data.blocked),
-      })
+      setAiGuideResponse({ text: data.reply, blocked: data.blocked })
     } catch {
       setAiGuideResponse({
         text: `📘 Guía rápida (${topicLabels[guideTopic]}): ${activeGuide.classroomActivity} Cierre: ${activeGuide.reflectionPrompt}`,

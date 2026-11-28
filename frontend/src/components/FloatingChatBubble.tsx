@@ -1,9 +1,13 @@
 import React, { useState, useRef, useEffect } from 'react';
+import { sendChatMessage } from '../services/api';
+import type { AcademicContext, ChatTurn } from '../types/api';
 
 export interface FloatingChatBubbleProps {
   role?: 'student' | 'teacher';
   language?: 'es' | 'en' | 'pt';
   contextHint?: string;
+  /** Contexto académico anónimo del estudiante (sección y temas débiles). */
+  academicContext?: AcademicContext;
 }
 
 interface ChatMessage {
@@ -11,14 +15,15 @@ interface ChatMessage {
   sender: 'user' | 'bot';
   text: string;
   isPrivacyAlert?: boolean;
+  /** Bienvenida o error local: no viaja en el historial. */
+  local?: boolean;
 }
-
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 
 export const FloatingChatBubble: React.FC<FloatingChatBubbleProps> = ({
   role = 'student',
   language = 'es',
-  contextHint = ''
+  contextHint = '',
+  academicContext
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [input, setInput] = useState('');
@@ -27,10 +32,11 @@ export const FloatingChatBubble: React.FC<FloatingChatBubbleProps> = ({
     {
       id: 'welcome',
       sender: 'bot',
+      local: true,
       text:
         role === 'teacher'
           ? 'Hola, profe. Puedo ayudarte a diseñar guías didácticas y dinámicas grupales sin exponer datos personales de tus alumnos.'
-          : '¡Hola! Soy tu copiloto AULA AI. Pregúntame por qué fallaste un ejercicio, traduce lecturas (ES/EN/PT) o armemos tu horario de estudio.'
+          : '¡Hola! Soy tu tutor de matemáticas básicas (aritmética y álgebra). Pregúntame lo que quieras y lo vemos paso a paso.'
     }
   ]);
 
@@ -41,10 +47,11 @@ export const FloatingChatBubble: React.FC<FloatingChatBubbleProps> = ({
       {
         id: `welcome-${role}`,
         sender: 'bot',
+        local: true,
         text:
           role === 'teacher'
             ? 'Modo Docente activo: Pide guías didácticas para reforzar temas críticos del grupo. Recuerda usar códigos anónimos (ej. alum-demo-45).'
-            : 'Modo Estudiante activo: Te explico el porqué de cada paso sin darte la respuesta directa, traduzco lecturas y organizo tu plan de estudio.'
+            : 'Tutor de Matemáticas Básicas: te explico aritmética y álgebra paso a paso, sin darte la respuesta directa.'
       }
     ]);
   }, [role]);
@@ -61,17 +68,24 @@ export const FloatingChatBubble: React.FC<FloatingChatBubbleProps> = ({
           'Probar candado: expediente de Juan Pérez'
         ]
       : [
-          '¿Por qué fallé este ejercicio?',
-          'Armar mi horario de estudio',
-          'Traducir lectura a Inglés y Portugués'
+          'Fracciones con distinto denominador',
+          '¿Cómo calculo un porcentaje?',
+          'Jerarquía de operaciones',
+          'Despejar x en una ecuación'
         ];
 
   const sendMessage = async (textToSend?: string) => {
     const query = (textToSend ?? input).trim();
     if (!query || loading) return;
 
+    const history: ChatTurn[] = messages
+      .filter((m) => !m.local)
+      .slice(-6)
+      .map((m) => ({ role: m.sender === 'user' ? 'user' : 'tutor', text: m.text }));
+
+    const stamp = Date.now();
     const userMsg: ChatMessage = {
-      id: `${Date.now()}-u`,
+      id: `${stamp}-u`,
       sender: 'user',
       text: query
     };
@@ -81,33 +95,32 @@ export const FloatingChatBubble: React.FC<FloatingChatBubbleProps> = ({
     setLoading(true);
 
     try {
-      const response = await fetch(`${API_BASE}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: query,
-          role,
-          language,
-          context: contextHint
-        })
+      const data = await sendChatMessage({
+        message: query,
+        role,
+        language,
+        context: contextHint,
+        history,
+        academicContext
       });
-
-      const data = await response.json();
       setMessages((prev) => [
-        ...prev,
+        // Un mensaje bloqueado por privacidad no debe viajar en el historial.
+        ...(data.blocked ? prev.map((m) => (m.id === userMsg.id ? { ...m, local: true } : m)) : prev),
         {
-          id: `${Date.now()}-b`,
+          id: `${stamp}-b`,
           sender: 'bot',
-          text: data.reply || 'No pude procesar la consulta en este momento.',
-          isPrivacyAlert: Boolean(data.blocked)
+          text: data.reply,
+          isPrivacyAlert: data.blocked,
+          local: data.blocked
         }
       ]);
     } catch {
       setMessages((prev) => [
         ...prev,
         {
-          id: `${Date.now()}-err`,
+          id: `${stamp}-err`,
           sender: 'bot',
+          local: true,
           text:
             role === 'teacher'
               ? '📘 Guía rápida (modo offline): Divide la clase en bloques de 15 min usando material visual y códigos anónimos.'
@@ -172,6 +185,9 @@ export const FloatingChatBubble: React.FC<FloatingChatBubbleProps> = ({
 
           {/* Messages */}
           <div
+            role="log"
+            aria-live="polite"
+            aria-label="Conversación con el tutor"
             style={{
               flex: 1,
               padding: '12px',
@@ -192,6 +208,7 @@ export const FloatingChatBubble: React.FC<FloatingChatBubbleProps> = ({
                   padding: '9px 12px',
                   borderRadius: '12px',
                   whiteSpace: 'pre-line',
+                  overflowWrap: 'anywhere',
                   backgroundColor: m.isPrivacyAlert
                     ? '#7f1d1d'
                     : m.sender === 'user'
@@ -223,6 +240,7 @@ export const FloatingChatBubble: React.FC<FloatingChatBubbleProps> = ({
               <button
                 key={chip}
                 onClick={() => sendMessage(chip)}
+                disabled={loading}
                 style={{
                   whiteSpace: 'nowrap',
                   fontSize: '11px',
@@ -231,7 +249,8 @@ export const FloatingChatBubble: React.FC<FloatingChatBubbleProps> = ({
                   border: `1px solid ${accentColor}`,
                   backgroundColor: 'rgba(255,255,255,0.05)',
                   color: '#e2e8f0',
-                  cursor: 'pointer'
+                  cursor: loading ? 'not-allowed' : 'pointer',
+                  opacity: loading ? 0.5 : 1
                 }}
               >
                 {chip}
@@ -255,12 +274,14 @@ export const FloatingChatBubble: React.FC<FloatingChatBubbleProps> = ({
           >
             <input
               type="text"
+              aria-label="Escribe tu mensaje al tutor"
+              maxLength={500}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               placeholder={
                 role === 'teacher'
                   ? 'Pide una guía o dinámica...'
-                  : 'Pregunta sobre tu ejercicio o horario...'
+                  : 'Pregunta sobre aritmética o álgebra...'
               }
               style={{
                 flex: 1,
@@ -275,7 +296,8 @@ export const FloatingChatBubble: React.FC<FloatingChatBubbleProps> = ({
             />
             <button
               type="submit"
-              disabled={loading}
+              disabled={loading || !input.trim()}
+              aria-label="Enviar mensaje"
               style={{
                 padding: '8px 12px',
                 borderRadius: '8px',
@@ -283,7 +305,8 @@ export const FloatingChatBubble: React.FC<FloatingChatBubbleProps> = ({
                 backgroundColor: accentColor,
                 color: '#fff',
                 fontWeight: 600,
-                cursor: 'pointer'
+                cursor: loading || !input.trim() ? 'not-allowed' : 'pointer',
+                opacity: loading || !input.trim() ? 0.55 : 1
               }}
             >
               Enviar
@@ -295,6 +318,8 @@ export const FloatingChatBubble: React.FC<FloatingChatBubbleProps> = ({
       {/* Floating Toggle Button */}
       <button
         onClick={() => setIsOpen((prev) => !prev)}
+        aria-expanded={isOpen}
+        aria-label={isOpen ? 'Cerrar chat del tutor' : 'Abrir chat del tutor'}
         style={{
           float: 'right',
           padding: '13px 18px',

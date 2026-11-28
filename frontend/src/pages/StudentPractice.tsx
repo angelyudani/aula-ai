@@ -3,6 +3,14 @@ import type { DiagnosticReport, PracticeStats, StudentTopic } from '../types/stu
 import { topicLabels, weakestTopic } from '../types/student'
 import type { Section } from '../components/Navbar'
 import { TutorChat } from '../components/TutorChat'
+import type { AcademicContext } from '../types/api'
+import type { PlayerState } from '../types/student'
+import { baseXpForHints, comboMultiplier, type GameDispatch } from '../services/gamification'
+
+type TrainingMode = 'guided' | 'quick'
+type Celebration = { kind: 'streak3' | 'streak5' | 'quick'; xp?: number }
+const QUICK_SERIES = 3
+const QUICK_BONUS_XP = 50
 
 type Exercise = {
   id: string
@@ -313,16 +321,6 @@ const exercises: Record<StudentTopic, Exercise[]> = {
   ],
 }
 
-function inferPracticeErrorPattern(topic: StudentTopic, selected: string): string {
-  if (topic === 'fracciones') {
-    if (selected === '2/6' || selected === '2/9' || selected === '2/10') return 'suma_lineal_denominadores'
-    return 'denominador_comun_fracciones'
-  }
-  if (topic === 'suma') return 'reagrupacion_valor_posicional'
-  if (topic === 'resta') return 'desagrupacion_o_conversion_unidades'
-  return 'descomposicion_factores_tablas'
-}
-
 function recommendationReason(topic: StudentTopic, percentage: number) {
   return percentage < 50
     ? `En el diagnóstico, ${topicLabels[topic].toLowerCase()} tuvo ${percentage}% de aciertos. Practicar paso a paso puede ayudarte a consolidar las ideas.`
@@ -348,16 +346,30 @@ export default function StudentPractice({
   stats,
   onStatsChange,
   onNavigate,
+  chatContext,
+  player,
+  trainSignal,
+  onGame,
 }: {
   report: DiagnosticReport | null
   stats: PracticeStats
   onStatsChange: (stats: PracticeStats) => void
   onNavigate: (section: Section) => void
+  /** Contexto académico anónimo de la sesión (sección activa y temas débiles). */
+  chatContext: AcademicContext
+  player: PlayerState
+  /** Cambia cuando el alumno pulsa "Entrenar mi tema más débil" en Progreso. */
+  trainSignal: number
+  onGame: GameDispatch
 }) {
   const target: StudentTopic = report ? weakestTopic(report.topics) : 'fracciones'
   const [selectedTopic, setSelectedTopic] = useState<StudentTopic | null>(null)
   const topic = selectedTopic ?? target
-  const topicExercises = exercises[topic]
+  const [mode, setMode] = useState<TrainingMode>('guided')
+  const topicExercises = mode === 'quick' ? exercises[topic].slice(0, QUICK_SERIES) : exercises[topic]
+  const [fx, setFx] = useState<'correct' | 'wrong' | null>(null)
+  const [reward, setReward] = useState<{ xp: number; multiplier: number } | null>(null)
+  const [celebration, setCelebration] = useState<Celebration | null>(null)
   const [index, setIndex] = useState(0)
   const [answer, setAnswer] = useState('')
   const [message, setMessage] = useState('')
@@ -378,6 +390,39 @@ export default function StudentPractice({
     setSolved(false)
     setSolvedInRun(0)
   }, [report?.completedAt])
+
+  const resetRound = () => {
+    setIndex(0)
+    setAnswer('')
+    setMessage('')
+    setReflection(null)
+    setHintLevel(0)
+    setSolved(false)
+    setSolvedInRun(0)
+    setReward(null)
+    setCelebration(null)
+  }
+
+  const changeMode = (next: TrainingMode) => {
+    if (next === mode) return
+    setMode(next)
+    if (next === 'guided') setSelectedTopic(null)
+    resetRound()
+  }
+
+  useEffect(() => {
+    if (trainSignal === 0) return
+    setMode('guided')
+    setSelectedTopic(null)
+    resetRound()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trainSignal])
+
+  useEffect(() => {
+    if (!fx) return
+    const timer = window.setTimeout(() => setFx(null), 750)
+    return () => window.clearTimeout(timer)
+  }, [fx])
 
   const updateStats = (correct: boolean, exerciseId?: string) => {
     const alreadyCompleted = exerciseId ? stats.completedExerciseIds.includes(exerciseId) : true
@@ -405,7 +450,16 @@ export default function StudentPractice({
         explanation: exercise.conceptRule,
         adaptiveTip: `Adaptado a tu ${levelLabel}: ya puedes avanzar al siguiente reto o explicar la regla con tus propias palabras.`,
       })
-      setSolvedInRun((count) => Math.min(count + 1, topicExercises.length))
+      const newSolved = Math.min(solvedInRun + 1, topicExercises.length)
+      setSolvedInRun(newSolved)
+      const result = onGame({ type: 'practice-answer', correct: true, hintsUsed: hintLevel })
+      setReward({ xp: result.xpGained, multiplier: result.multiplier })
+      setFx('correct')
+      if (mode === 'quick' && solvedInRun + 1 === topicExercises.length) {
+        onGame({ type: 'bonus', xp: QUICK_BONUS_XP, label: 'Reto Rápido completado', badge: 'quick-challenge' })
+        setCelebration({ kind: 'quick', xp: QUICK_BONUS_XP })
+      } else if (result.player.streak === 5) setCelebration({ kind: 'streak5' })
+      else if (result.player.streak === 3) setCelebration({ kind: 'streak3' })
       onStatsChange({
         ...stats,
         attempts: stats.attempts + 1,
@@ -429,6 +483,9 @@ export default function StudentPractice({
             : `Adaptado a tu ${levelLabel}: verifica tu operación intermedia antes de elegir otra opción.`,
       })
       setHintLevel((current) => Math.min(current + 1, exercise.hints.length))
+      onGame({ type: 'practice-answer', correct: false })
+      setReward(null)
+      setFx('wrong')
       updateStats(false)
     }
   }
@@ -440,6 +497,8 @@ export default function StudentPractice({
     setReflection(null)
     setHintLevel(0)
     setSolved(false)
+    setReward(null)
+    setCelebration(null)
   }
 
   const revealHint = () => setHintLevel((current) => Math.min(current + 1, exercise.hints.length))
@@ -461,13 +520,29 @@ export default function StudentPractice({
         <span className="session-data-pill"><span className="live-dot" /> {getStudentLevelLabel(currentTopicPercentage)}</span>
       </div>
 
+      <div className="arena-bar glass-panel" aria-label="Arena de misiones">
+        <div className="mode-selector" role="group" aria-label="Modo de entrenamiento">
+          <button type="button" className={mode === 'guided' ? 'selected' : ''} aria-pressed={mode === 'guided'} onClick={() => changeMode('guided')}>
+            <span aria-hidden="true">🧭</span> Misión Guiada <small>Recomendada: {topicLabels[target]}</small>
+          </button>
+          <button type="button" className={mode === 'quick' ? 'selected' : ''} aria-pressed={mode === 'quick'} onClick={() => changeMode('quick')}>
+            <span aria-hidden="true">⚡</span> Reto Rápido <small>{QUICK_SERIES} ejercicios · +{QUICK_BONUS_XP} XP extra</small>
+          </button>
+        </div>
+        <div className={`combo-meter combo-x${comboMultiplier(player.streak)}`} aria-live="polite">
+          <span className="combo-label">COMBO</span>
+          <strong key={player.streak}>x{comboMultiplier(player.streak)}</strong>
+          <small>🔥 racha {player.streak} · mejor {player.bestStreak}</small>
+        </div>
+      </div>
+
       <div className="practice-overview-grid">
         <article className="practice-recommendation glass-panel">
           <span className="eyebrow"><span className="eyebrow-dot" /> RECOMENDACIÓN PERSONALIZADA</span>
           <div className="practice-rec-main"><span className={`topic-icon ${topicIconClass(target)}`}>{topicSymbol(target)}</span><div><span className="topic-overline">EMPEZAMOS POR TU ÁREA DE OPORTUNIDAD</span><h2>{topicLabels[target]}</h2></div><strong className="practice-score">{report.topics.find((item) => item.topic === target)?.percentage ?? 0}%<small> dominio</small></strong></div>
           <p>{recommendationReason(target, report.topics.find((item) => item.topic === target)?.percentage ?? 0)}</p>
           <div className="topic-switch" role="group" aria-label="Elegir tema de práctica">
-            {(['suma', 'resta', 'multiplicacion', 'fracciones'] as StudentTopic[]).map((item) => <button key={item} type="button" className={topic === item ? 'selected' : ''} aria-pressed={topic === item} onClick={() => { setSelectedTopic(item); setIndex(0); setAnswer(''); setMessage(''); setReflection(null); setHintLevel(0); setSolved(false); setSolvedInRun(0) }}>{topicLabels[item]} <span>{report.topics.find((row) => row.topic === item)?.percentage ?? 0}%</span></button>)}
+            {(['suma', 'resta', 'multiplicacion', 'fracciones'] as StudentTopic[]).map((item) => <button key={item} type="button" className={topic === item ? 'selected' : ''} aria-pressed={topic === item} onClick={() => { setSelectedTopic(item); setIndex(0); setAnswer(''); setMessage(''); setReflection(null); setHintLevel(0); setSolved(false); setSolvedInRun(0); setReward(null); setCelebration(null) }}>{topicLabels[item]} <span>{report.topics.find((row) => row.topic === item)?.percentage ?? 0}%</span></button>)}
           </div>
         </article>
 
@@ -481,7 +556,7 @@ export default function StudentPractice({
       </div>
 
       <div className="practice-session-grid">
-        <article className="exercise-card glass-panel" aria-labelledby="exercise-question" key={`${topic}-${exercise.id}`}>
+        <article className={`exercise-card glass-panel ${fx === 'correct' ? 'fx-correct' : fx === 'wrong' ? 'fx-wrong' : ''}`} aria-labelledby="exercise-question" key={`${topic}-${exercise.id}`}>
           <div className="exercise-card-head"><div><span className="eyebrow muted-eyebrow">EJERCICIO {String(index + 1).padStart(2, '0')} <span className="exercise-total">/ {String(topicExercises.length).padStart(2, '0')}</span></span><h2>{topicLabels[topic]}</h2></div><span className="exercise-kind">MICRO-REFLEXIÓN</span></div>
           <div className="exercise-progress-track" aria-hidden="true"><span style={{ width: `${Math.round(((index + 1) / topicExercises.length) * 100)}%` }} /></div>
           <div className="exercise-question-block"><span className="question-kicker">PIENSA PASO A PASO</span><h3 id="exercise-question">{exercise.prompt}</h3><p>Elige una opción. Al comprobar, verás por qué se acepta o rechaza tu razonamiento.</p></div>
@@ -493,6 +568,7 @@ export default function StudentPractice({
               <span aria-hidden="true">{solved ? '✓' : '↗'}</span>
               <div>
                 <strong>{message}</strong>
+                {solved && reward && <span className="xp-reward-pill">+{reward.xp} XP{reward.multiplier > 1 ? ` · Combo x${reward.multiplier}` : ''}</span>}
                 {reflection && (
                   <div style={{ marginTop: '6px', fontSize: '0.92em', lineHeight: 1.45 }}>
                     <p style={{ margin: '0 0 4px 0' }}>
@@ -504,15 +580,21 @@ export default function StudentPractice({
               </div>
             </div>
           )}
+          {celebration && (
+            <div className="celebration-card" role="status">
+              <span className="celebration-emoji" aria-hidden="true">{celebration.kind === 'streak5' ? '⚡' : celebration.kind === 'quick' ? '🚀' : '🔥'}</span>
+              <div>
+                <strong>{celebration.kind === 'streak5' ? '¡Racha de 5! Imparable' : celebration.kind === 'quick' ? `¡Reto Rápido completado! +${celebration.xp} XP de bono` : '¡Racha de 3! Estás en llamas'}</strong>
+                <small>{celebration.kind === 'quick' ? 'Terminaste la serie de 3 ejercicios.' : 'Sigue encadenando aciertos para subir tu combo.'}</small>
+              </div>
+            </div>
+          )}
+          {!solved && <div className="xp-preview">Vale hasta <b>+{baseXpForHints(hintLevel) * comboMultiplier(player.streak)} XP</b> ahora (menos pistas = más XP)</div>}
           {solved ? <div className="exercise-actions"><span className="answer-hint">¡Avanzaste un paso!</span><button className="button button-primary" type="button" onClick={nextExercise}>Siguiente ejercicio <span aria-hidden="true">→</span></button></div> : <div className="exercise-actions"><button className="button button-quiet" type="button" onClick={revealHint} disabled={hintLevel >= exercise.hints.length}>Dame una pista <span aria-hidden="true">✧</span></button><button className="button button-primary" type="button" disabled={!answer} onClick={checkAnswer}>Comprobar <span aria-hidden="true">→</span></button></div>}
         </article>
 
         <aside className="practice-help-column">
-          <TutorChat
-            questionPrompt={exercise.prompt}
-            studentAnswer={answer || 'Aún no ha seleccionado una opción'}
-            errorPattern={inferPracticeErrorPattern(topic, answer)}
-          />
+          <TutorChat academicContext={{ ...chatContext, activeTopic: topic, activeExercise: exercise.prompt }} challengeTopic={target} onGame={onGame} />
           <article className="thinking-card"><span className="thinking-icon">✧</span><span className="eyebrow muted-eyebrow">PISTAS RÁPIDAS</span><h3>Construye el razonamiento.</h3><p>{hintLevel > 0 ? exercise.hints[hintLevel - 1] : 'Intenta resolverlo con calma. Puedes pedir pistas al Tutor IA o usar las pistas rápidas.'}</p><div className="hint-steps" aria-label={`Pista ${hintLevel} de 3`}>{exercise.hints.map((_, hintIndex) => <span className={hintIndex < hintLevel ? 'hint-shown' : ''} key={hintIndex} />)}</div></article>
           <article className="practice-focus-card"><span className="focus-check">✓</span><p>Equivocarse es parte del proceso. Aquí avanzas cuando comprendes el porqué de cada paso.</p></article>
         </aside>
