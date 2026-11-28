@@ -1,4 +1,5 @@
-import { useState, type CSSProperties } from 'react'
+import { useState, type CSSProperties, type ReactNode } from 'react'
+import type { GameDispatch } from '../services/gamification'
 import type { Section } from '../components/Navbar'
 
 type Language = 'es' | 'en' | 'pt'
@@ -486,6 +487,60 @@ const READINGS: ReadingWork[] = [
   },
 ]
 
+const READING_XP = 40
+
+const GAME_LABELS: Record<Language, { full: string; scenes: string; prev: string; next: string; scene: (a: number, b: number) => string; view: string; glossHint: string; xp: string }> = {
+  es: { full: 'Vista Completa', scenes: 'Modo Escenas', prev: 'Escena anterior', next: 'Siguiente escena', scene: (a, b) => `Escena ${a} de ${b}`, view: 'Modo de lectura', glossHint: 'Toca las palabras resaltadas para ver su significado.', xp: `+${READING_XP} XP y medalla al terminar las preguntas` },
+  en: { full: 'Full View', scenes: 'Scene Mode', prev: 'Previous scene', next: 'Next scene', scene: (a, b) => `Scene ${a} of ${b}`, view: 'Reading mode', glossHint: 'Tap the highlighted words to see their meaning.', xp: `+${READING_XP} XP and a badge after the questions` },
+  pt: { full: 'Vista Completa', scenes: 'Modo Cenas', prev: 'Cena anterior', next: 'Próxima cena', scene: (a, b) => `Cena ${a} de ${b}`, view: 'Modo de leitura', glossHint: 'Toque nas palavras destacadas para ver o significado.', xp: `+${READING_XP} XP e uma medalha ao terminar as perguntas` },
+}
+
+function escapeRegExp(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/** Palabra del glosario resaltada dentro del texto, con tarjeta flotante al pasar el cursor, enfocar o tocar. */
+function GlossaryWord({ word, meaning, accent }: { word: string; meaning: string; accent?: string }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <span className="gloss-wrap" onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
+      <button
+        type="button"
+        className="gloss-term"
+        style={accent ? { color: accent, borderBottomColor: accent } : undefined}
+        aria-expanded={open}
+        onClick={() => setOpen((current) => !current)}
+        onBlur={() => setOpen(false)}
+        onKeyDown={(event) => { if (event.key === 'Escape') setOpen(false) }}
+      >
+        {word}
+      </button>
+      {open && <span className="gloss-card" role="tooltip"><strong>{word}</strong>{meaning}</span>}
+    </span>
+  )
+}
+
+/** Divide el párrafo y resalta cada término del glosario (coincide por raíz para admitir conjugaciones y plurales). */
+function renderWithGlossary(paragraph: string, glossary: GlossaryItem[], accent?: string): ReactNode[] {
+  const stems = glossary
+    .map((item) => ({ item, stem: item.term.length > 5 ? item.term.slice(0, -2) : item.term }))
+    .sort((a, b) => b.stem.length - a.stem.length)
+  if (stems.length === 0) return [paragraph]
+  const pattern = new RegExp(`(?<![\\p{L}])(${stems.map(({ stem }) => escapeRegExp(stem)).join('|')})\\p{L}*`, 'giu')
+  const nodes: ReactNode[] = []
+  let last = 0
+  for (const match of paragraph.matchAll(pattern)) {
+    const start = match.index ?? 0
+    const found = stems.find(({ stem }) => match[0].toLowerCase().startsWith(stem.toLowerCase()))
+    if (!found) continue
+    if (start > last) nodes.push(paragraph.slice(last, start))
+    nodes.push(<GlossaryWord key={`${start}-${match[0]}`} word={match[0]} meaning={found.item.meaning} accent={accent} />)
+    last = start + match[0].length
+  }
+  if (last < paragraph.length) nodes.push(paragraph.slice(last))
+  return nodes
+}
+
 const FONT_SIZE_MAP: Record<FontScale, { fontSize: string; titleSize: string; lineHeight: string }> = {
   normal: { fontSize: '1rem', titleSize: '1.5rem', lineHeight: '1.7' },
   large: { fontSize: '1.25rem', titleSize: '1.75rem', lineHeight: '1.8' },
@@ -573,7 +628,9 @@ const CONTRAST_THEMES: Record<
   },
 }
 
-export default function StudentReading({ onNavigate }: { onNavigate: (section: Section) => void }) {
+export default function StudentReading({ onNavigate, onGame }: { onNavigate: (section: Section) => void; onGame: GameDispatch }) {
+  const [viewMode, setViewMode] = useState<'full' | 'scenes'>('full')
+  const [sceneIndex, setSceneIndex] = useState(0)
   const [readingIndex, setReadingIndex] = useState(0)
   const [language, setLanguage] = useState<Language>('es')
   const [fontScale, setFontScale] = useState<FontScale>('normal')
@@ -599,6 +656,7 @@ export default function StudentReading({ onNavigate }: { onNavigate: (section: S
 
   const selectReading = (nextReadingIdx: number) => {
     setReadingIndex(nextReadingIdx)
+    setSceneIndex(0)
     setIndex(0)
     setSelectedIndex(null)
     setChecked(false)
@@ -616,6 +674,9 @@ export default function StudentReading({ onNavigate }: { onNavigate: (section: S
   }
 
   const nextQuestion = () => {
+    if (index === questions.length - 1) {
+      onGame({ type: 'bonus', xp: READING_XP, label: `Lectura completada: ${localized.title}`, key: `reading:${currentWork.id}`, badge: 'first-reading' })
+    }
     setIndex((current) => current + 1)
     setSelectedIndex(null)
     setChecked(false)
@@ -629,6 +690,11 @@ export default function StudentReading({ onNavigate }: { onNavigate: (section: S
     setAttempts(0)
     setCorrect(0)
   }
+
+  const g = GAME_LABELS[language]
+  const totalScenes = localized.paragraphs.length
+  const safeScene = Math.min(sceneIndex, Math.max(totalScenes - 1, 0))
+  const visibleParagraphs = viewMode === 'scenes' ? [{ text: localized.paragraphs[safeScene], idx: safeScene }] : localized.paragraphs.map((text, idx) => ({ text, idx }))
 
   const readerSurfaceStyle: CSSProperties = {
     ...themePalette.card,
@@ -770,9 +836,15 @@ export default function StudentReading({ onNavigate }: { onNavigate: (section: S
             </div>
 
             <div className="reading-text">
-              {localized.paragraphs.map((paragraph, paragraphIndex) => (
+              <div className="reading-view-toggle" role="group" aria-label={g.view}>
+                <button type="button" aria-pressed={viewMode === 'full'} className={viewMode === 'full' ? 'selected' : ''} onClick={() => setViewMode('full')}>📜 {g.full}</button>
+                <button type="button" aria-pressed={viewMode === 'scenes'} className={viewMode === 'scenes' ? 'selected' : ''} onClick={() => setViewMode('scenes')}>🎬 {g.scenes}</button>
+              </div>
+              <p className="reading-gloss-hint">✧ {g.glossHint} <span>{g.xp}</span></p>
+              {visibleParagraphs.map(({ text, idx }) => (
                 <p
-                  key={paragraphIndex}
+                  key={`${viewMode}-${idx}`}
+                  className={viewMode === 'scenes' ? 'scene-paragraph' : undefined}
                   style={{
                     color: themePalette.bodyColor,
                     marginBottom: '1rem',
@@ -780,9 +852,21 @@ export default function StudentReading({ onNavigate }: { onNavigate: (section: S
                     lineHeight: FONT_SIZE_MAP[fontScale].lineHeight,
                   }}
                 >
-                  {paragraph}
+                  {renderWithGlossary(text, localized.glossary, themePalette.accentColor)}
                 </p>
               ))}
+              {viewMode === 'scenes' && (
+                <div className="scene-nav">
+                  <div className="scene-progress" role="progressbar" aria-label={g.scene(safeScene + 1, totalScenes)} aria-valuenow={safeScene + 1} aria-valuemin={1} aria-valuemax={totalScenes}>
+                    <span style={{ width: `${Math.round(((safeScene + 1) / totalScenes) * 100)}%` }} />
+                  </div>
+                  <div className="scene-nav-row">
+                    <button type="button" className="button button-secondary" disabled={safeScene === 0} onClick={() => setSceneIndex(safeScene - 1)}>← {g.prev}</button>
+                    <span>{g.scene(safeScene + 1, totalScenes)}</span>
+                    <button type="button" className="button button-primary" disabled={safeScene >= totalScenes - 1} onClick={() => setSceneIndex(safeScene + 1)}>{g.next} →</button>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Glosario bilingüe/contextual */}

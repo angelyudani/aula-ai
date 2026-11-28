@@ -1,85 +1,157 @@
-import React, { useState, useEffect } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { sendChatMessage } from "../services/api";
+import type { AcademicContext, ChatTurn } from "../types/api";
+import { topicLabels, type StudentTopic } from "../types/student";
+import type { GameDispatch } from "../services/gamification";
 
 export interface TutorChatProps {
-  questionPrompt: string;
-  studentAnswer: string;
-  errorPattern: string;
+  /** Contexto académico anónimo de la sesión (sección, temas débiles, ejercicio activo). */
+  academicContext: AcademicContext;
+  /** Tema sobre el que se lanza el mini-reto (por defecto, el más bajo del diagnóstico). */
+  challengeTopic?: StudentTopic;
+  /** Si se entrega, responder un mini-reto otorga XP y medalla. */
+  onGame?: GameDispatch;
 }
+
+const MINI_CHALLENGE_XP = 20;
 
 interface ChatMessage {
   id: string;
   sender: "tutor" | "student";
-  level?: 1 | 2 | 3;
   text: string;
+  /** Mensajes de bienvenida/error: se muestran pero no se envían como historial. */
+  local?: boolean;
+  alert?: boolean;
 }
 
-export const TutorChat: React.FC<TutorChatProps> = ({
-  questionPrompt,
-  studentAnswer,
-  errorPattern,
-}) => {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+const WELCOME =
+  "¡Hola! Soy tu tutor de matemáticas básicas. Te explico aritmética y álgebra paso a paso y te hago preguntas para que descubras la respuesta tú mismo; no te resuelvo la tarea, te ayudo a entenderla.\n¿Con qué tema quieres empezar?";
+
+const SUGGESTIONS = [
+  "¿Cómo sumo fracciones con distinto denominador?",
+  "¿Cómo calculo el 15% de 80?",
+  "¿Qué operación se hace primero en 3 + 4 × 2?",
+  "¿Cómo despejo x en 2x + 3 = 11?",
+];
+
+const MAX_INPUT = 500;
+const MAX_HISTORY = 6; // últimos 3 turnos: controla el consumo de tokens
+
+const URL_RE = /(https?:\/\/[^\s<>"]+)/g;
+
+/** Enlaces https:// -> tarjeta clicable; **negritas** -> <strong>; el resto, texto plano (sin HTML inyectado). */
+function renderInline(line: string, key: string) {
+  return line.split(URL_RE).flatMap((chunk, i) => {
+    if (/^https?:\/\//.test(chunk)) {
+      const url = chunk.replace(/[.,;)]+$/, "");
+      return [
+        <a key={`${key}-u${i}`} className="chat-video-link" href={url} target="_blank" rel="noopener noreferrer">
+          Ver video en YouTube ↗
+        </a>,
+      ];
+    }
+    return renderBold(chunk, `${key}-${i}`);
+  });
+}
+
+function renderBold(line: string, key: string) {
+  return line.split(/(\*\*[^*]+\*\*)/g).map((part, index) =>
+    part.startsWith("**") && part.endsWith("**") && part.length > 4 ? (
+      <strong key={`${key}-${index}`}>{part.slice(2, -2)}</strong>
+    ) : (
+      <React.Fragment key={`${key}-${index}`}>{part}</React.Fragment>
+    ),
+  );
+}
+
+/** Respeta saltos de línea y destaca los pasos numerados (1. / 2) / - / •) con sangría. */
+function FormattedText({ text }: { text: string }) {
+  const lines = text.split("\n");
+  return (
+    <>
+      {lines.map((line, index) => {
+        const key = `l${index}`;
+        if (!line.trim()) return <div key={key} style={{ height: "0.4rem" }} />;
+        const step = line.match(/^\s*(\d+[.)]|[-•*])\s+(.*)$/);
+        if (step) {
+          return (
+            <div key={key} style={{ display: "flex", gap: "0.4rem", margin: "0.15rem 0" }}>
+              <span style={{ fontWeight: 700, color: "#9333ea", minWidth: "1.2rem" }}>{step[1]}</span>
+              <span>{renderInline(step[2], key)}</span>
+            </div>
+          );
+        }
+        return (
+          <div key={key} style={{ margin: "0.1rem 0" }}>
+            {renderInline(line, key)}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+export const TutorChat: React.FC<TutorChatProps> = ({ academicContext, challengeTopic, onGame }) => {
+  const [messages, setMessages] = useState<ChatMessage[]>([
+    { id: "welcome", sender: "tutor", text: WELCOME, local: true },
+  ]);
+  const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
-  const [unlockedLevel, setUnlockedLevel] = useState<number>(0);
+  const logRef = useRef<HTMLDivElement | null>(null);
+  // 'asked': el tutor ya lanzó un mini-reto y falta la respuesta del alumno.
+  const [challenge, setChallenge] = useState<"idle" | "asked">("idle");
+  const topicForChallenge: StudentTopic = challengeTopic ?? academicContext.weakTopics?.[0]?.topic ?? "fracciones";
+
+  const conversationStarted = messages.some((msg) => msg.sender === "student");
 
   useEffect(() => {
-    setMessages([
-      {
-        id: "welcome",
-        sender: "tutor",
-        text: "Estoy aquí para ayudarte a razonar el problema paso a paso. Pide una pista si te atoras.",
-      },
-    ]);
-    setUnlockedLevel(0);
-  }, [questionPrompt]);
+    const log = logRef.current;
+    if (log) log.scrollTop = log.scrollHeight;
+  }, [messages, loading]);
 
-  const requestHint = async (level: 1 | 2 | 3) => {
-    if (loading) return;
+  const sendMessage = async (raw: string, isChallengeRequest = false) => {
+    const text = raw.trim();
+    if (!text || loading) return;
 
-    const labels: Record<1 | 2 | 3, string> = {
-      1: "Dame una pista inicial",
-      2: "Explícame el concepto",
-      3: "Muéstrame un ejemplo similar",
-    };
+    const history: ChatTurn[] = messages
+      .filter((msg) => !msg.local && !msg.alert)
+      .slice(-MAX_HISTORY)
+      .map((msg) => ({ role: msg.sender === "student" ? "user" : "tutor", text: msg.text }));
 
-    setMessages((prev) => [
-      ...prev,
-      { id: `req-${Date.now()}`, sender: "student", text: labels[level] },
-    ]);
+    const stamp = Date.now();
+    setMessages((prev) => [...prev, { id: `u-${stamp}`, sender: "student", text }]);
+    setInput("");
     setLoading(true);
 
     try {
-      const apiUrl = import.meta.env.VITE_API_URL || "http://localhost:3000";
-      const res = await fetch(`${apiUrl}/tutor/hint`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          questionPrompt,
-          studentAnswer,
-          errorPattern,
-          hintLevel: level,
-        }),
+      const data = await sendChatMessage({
+        message: text,
+        role: "student",
+        language: "es",
+        history,
+        academicContext,
       });
-
-      const data = await res.json();
-
+      if (!data.blocked) {
+        if (isChallengeRequest) setChallenge("asked");
+        else if (challenge === "asked") {
+          setChallenge("idle");
+          onGame?.({ type: "bonus", xp: MINI_CHALLENGE_XP, label: "Mini-reto del Tutor IA", badge: "tutor-explorer" });
+        }
+      }
       setMessages((prev) => [
-        ...prev,
-        {
-          id: `res-${Date.now()}`,
-          sender: "tutor",
-          level: data.hintLevel,
-          text: data.message,
-        },
+        // Un mensaje bloqueado por privacidad no debe viajar en el historial, o bloquearía las preguntas siguientes.
+        ...(data.blocked ? prev.map((msg) => (msg.id === `u-${stamp}` ? { ...msg, local: true } : msg)) : prev),
+        { id: `t-${stamp}`, sender: "tutor", text: data.reply, alert: data.blocked, local: data.blocked },
       ]);
-      setUnlockedLevel((prev) => Math.max(prev, level));
     } catch {
       setMessages((prev) => [
         ...prev,
         {
-          id: `err-${Date.now()}`,
+          id: `e-${stamp}`,
           sender: "tutor",
-          text: "Revisa primero los datos clave del problema y avanza paso a paso sin apresurarte.",
+          local: true,
+          alert: true,
+          text: "No pude conectarme con el tutor en este momento. Puedes volver a intentarlo, o revisa el problema paso a paso: ¿qué datos te da y qué te pide encontrar?",
         },
       ]);
     } finally {
@@ -87,9 +159,27 @@ export const TutorChat: React.FC<TutorChatProps> = ({
     }
   };
 
+  const requestVideo = () => {
+    const topic = academicContext.activeTopic ?? academicContext.weakTopics?.[0]?.topic ?? "fracciones";
+    const exercise = academicContext.activeExercise ? ` (ejercicio: ${academicContext.activeExercise})` : "";
+    void sendMessage(`Mándame un video de apoyo sobre ${topicLabels[topic]}${exercise}`.slice(0, 280));
+  };
+
+  const launchChallenge = () =>
+    void sendMessage(
+      `Lánzame un mini-reto de ${topicLabels[topicForChallenge]}: un acertijo corto de 1 paso, sin darme la respuesta. Espero mi turno para contestar.`,
+      true,
+    );
+
+  const handleSubmit = (event: React.FormEvent) => {
+    event.preventDefault();
+    void sendMessage(input);
+  };
+
   return (
     <article
       className="glass-panel"
+      aria-label="Tutor de Matemáticas Básicas"
       style={{
         display: "flex",
         flexDirection: "column",
@@ -101,9 +191,12 @@ export const TutorChat: React.FC<TutorChatProps> = ({
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.5rem" }}>
         <div>
           <span className="eyebrow muted-eyebrow" style={{ display: "block", marginBottom: "0.2rem" }}>
-            TUTOR INTELIGENTE AULA AI
+            TUTOR DE MATEMÁTICAS BÁSICAS
           </span>
-          <h3 style={{ margin: 0, fontSize: "1rem" }}>Guía socrática paso a paso</h3>
+          <h3 style={{ margin: 0, fontSize: "1rem" }}>Aritmética y Álgebra, paso a paso</h3>
+          <p style={{ margin: "0.2rem 0 0", fontSize: "0.74rem", opacity: 0.75 }}>
+            Te explico y refuerzo temas, sin hacerte la tarea.
+          </p>
         </div>
         <span className="session-pill" style={{ fontSize: "0.72rem", padding: "0.25rem 0.6rem" }}>
           <span className="live-dot" /> IA Activa
@@ -111,11 +204,15 @@ export const TutorChat: React.FC<TutorChatProps> = ({
       </div>
 
       <div
+        ref={logRef}
+        role="log"
+        aria-live="polite"
+        aria-label="Conversación con el tutor"
         style={{
           display: "flex",
           flexDirection: "column",
           gap: "0.6rem",
-          maxHeight: "230px",
+          height: "280px",
           overflowY: "auto",
           padding: "0.65rem",
           borderRadius: "0.75rem",
@@ -128,76 +225,98 @@ export const TutorChat: React.FC<TutorChatProps> = ({
             key={msg.id}
             style={{
               alignSelf: msg.sender === "student" ? "flex-end" : "flex-start",
-              maxWidth: "88%",
+              maxWidth: "92%",
               padding: "0.6rem 0.85rem",
               borderRadius: "0.75rem",
               fontSize: "0.84rem",
               lineHeight: 1.45,
+              overflowWrap: "anywhere",
               background:
                 msg.sender === "student"
                   ? "linear-gradient(135deg, #7c3aed, #a855f7)"
-                  : "rgba(255, 255, 255, 0.06)",
+                  : msg.alert
+                    ? "rgba(239, 68, 68, 0.12)"
+                    : "rgba(255, 255, 255, 0.06)",
               color: msg.sender === "student" ? "#ffffff" : "inherit",
-              border: msg.sender === "tutor" ? "1px solid rgba(168, 85, 247, 0.22)" : "none",
+              border:
+                msg.sender === "tutor"
+                  ? `1px solid ${msg.alert ? "rgba(239, 68, 68, 0.45)" : "rgba(168, 85, 247, 0.22)"}`
+                  : "none",
             }}
           >
-            {msg.level && (
-              <span
-                style={{
-                  display: "block",
-                  fontSize: "0.68rem",
-                  fontWeight: 700,
-                  textTransform: "uppercase",
-                  letterSpacing: "0.06em",
-                  color: "#c084fc",
-                  marginBottom: "0.2rem",
-                }}
-              >
-                Pista {msg.level}
-              </span>
-            )}
-            <p style={{ margin: 0 }}>{msg.text}</p>
+            {msg.sender === "student" ? msg.text : <FormattedText text={msg.text} />}
           </div>
         ))}
         {loading && (
-          <div style={{ fontSize: "0.78rem", opacity: 0.75, padding: "0.3rem 0.5rem" }}>
-            Analizando tu procedimiento...
-          </div>
+          <div style={{ fontSize: "0.78rem", opacity: 0.8, padding: "0.3rem 0.5rem" }}>Pensando...</div>
         )}
       </div>
 
-      <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
-        <span style={{ fontSize: "0.75rem", opacity: 0.75 }}>Elige el nivel de ayuda:</span>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "0.45rem" }}>
-          <button
-            type="button"
-            onClick={() => requestHint(1)}
-            disabled={loading}
-            className="button button-quiet"
-            style={{ padding: "0.5rem 0.45rem", fontSize: "0.75rem", justifyContent: "center" }}
-          >
-            1. Pista guía
-          </button>
-          <button
-            type="button"
-            onClick={() => requestHint(2)}
-            disabled={loading || unlockedLevel < 1}
-            className="button button-quiet"
-            style={{ padding: "0.5rem 0.45rem", fontSize: "0.75rem", justifyContent: "center" }}
-          >
-            2. Concepto
-          </button>
-          <button
-            type="button"
-            onClick={() => requestHint(3)}
-            disabled={loading || unlockedLevel < 2}
-            className="button button-quiet"
-            style={{ padding: "0.5rem 0.45rem", fontSize: "0.75rem", justifyContent: "center" }}
-          >
-            3. Ejemplo
-          </button>
-        </div>
+      <div className="mini-challenge-row">
+        <button type="button" className="button button-secondary mini-challenge-btn" disabled={loading} onClick={requestVideo}>
+          🎥 Video de apoyo sobre este tema
+        </button>
       </div>
+
+      {onGame && (
+        <div className="mini-challenge-row">
+          <button type="button" className="button button-secondary mini-challenge-btn" disabled={loading || challenge === "asked"} onClick={launchChallenge}>
+            🎯 Lánzame un mini-reto
+          </button>
+          <small>{challenge === "asked" ? `¡Responde el reto y gana +${MINI_CHALLENGE_XP} XP!` : `Tema: ${topicLabels[topicForChallenge]} · +${MINI_CHALLENGE_XP} XP`}</small>
+        </div>
+      )}
+
+      {!conversationStarted && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.4rem" }}>
+          <span style={{ fontSize: "0.72rem", opacity: 0.7 }}>Ideas para empezar (opcional):</span>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem" }}>
+            {SUGGESTIONS.map((suggestion) => (
+              <button
+                key={suggestion}
+                type="button"
+                className="button button-quiet"
+                disabled={loading}
+                onClick={() => void sendMessage(suggestion)}
+                style={{ padding: "0.35rem 0.6rem", fontSize: "0.72rem", textAlign: "left" }}
+              >
+                {suggestion}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <form onSubmit={handleSubmit} style={{ display: "flex", gap: "0.45rem" }}>
+        <input
+          type="text"
+          value={input}
+          onChange={(event) => setInput(event.target.value)}
+          maxLength={MAX_INPUT}
+          placeholder="Escribe tu duda de aritmética o álgebra..."
+          aria-label="Escribe tu pregunta de matemáticas"
+          autoComplete="off"
+          style={{
+            flex: 1,
+            minWidth: 0,
+            padding: "0.55rem 0.75rem",
+            borderRadius: "0.6rem",
+            border: "1px solid rgba(168, 85, 247, 0.35)",
+            background: "rgba(255, 255, 255, 0.05)",
+            color: "inherit",
+            fontSize: "0.84rem",
+          }}
+        />
+        <button
+          type="submit"
+          className="button button-primary"
+          disabled={loading || !input.trim()}
+          aria-label="Enviar pregunta al tutor"
+          style={{ padding: "0.5rem 0.9rem", fontSize: "0.8rem" }}
+        >
+          Enviar
+        </button>
+      </form>
     </article>
   );
 };

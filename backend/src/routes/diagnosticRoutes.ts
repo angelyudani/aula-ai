@@ -65,7 +65,10 @@ router.get('/student/:id/progress', async (req: Request, res: Response) => {
     .eq('student_id', id)
     .order('created_at', { ascending: false });
 
-  if (error) return res.status(500).json({ error: error.message });
+  if (error) {
+    console.error('Error al leer el progreso en Supabase:', error.message);
+    return res.status(500).json({ error: 'No se pudo cargar el progreso' });
+  }
   return res.json({ studentId: id, history: data || [] });
 });
 

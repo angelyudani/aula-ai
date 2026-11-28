@@ -41,7 +41,7 @@ export function evaluateDiagnostic(studentId: string, answers: StudentAnswer[]) 
   }
 
   const scoresByTopic: Record<string, number> = {};
-  let weakestTopic = 'fracciones_suma';
+  let weakestTopic = 'fracciones';
   let lowestScore = 101;
 
   for (const [topic, stat] of topicStats) {

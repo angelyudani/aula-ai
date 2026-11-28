@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { DiagnosticReport, PracticeStats, StudentTopic } from '../types/student'
-import { topicLabels } from '../types/student'
+import { BADGES, levelForXp, topicLabels, weakestTopic, type PlayerState } from '../types/student'
 import type { Section } from '../components/Navbar'
 
 type StudyTask = {
@@ -20,11 +20,15 @@ function percent(value: number) {
 export default function StudentProgress({
   report,
   stats,
+  player,
   onNavigate,
+  onTrainWeakest,
 }: {
   report: DiagnosticReport | null
   stats: PracticeStats
+  player: PlayerState
   onNavigate: (section: Section) => void
+  onTrainWeakest: () => void
 }) {
   const [completedTaskIds, setCompletedTaskIds] = useState<string[]>([])
   const [customTasks, setCustomTasks] = useState<StudyTask[]>([])
@@ -157,6 +161,31 @@ export default function StudentProgress({
           <span className="summary-caption">ejercicios resueltos correctamente</span>
         </article>
       </div>
+
+      <article className="glass-panel badge-showcase" aria-labelledby="badges-title">
+        <div className="progress-panel-heading">
+          <div>
+            <span className="eyebrow muted-eyebrow">VITRINA DE LOGROS</span>
+            <h2 id="badges-title">Medallas · Nivel {levelForXp(player.xp).level} {levelForXp(player.xp).title}</h2>
+          </div>
+          <span className="question-count">{player.unlockedBadges.length} / {BADGES.length} · {player.xp} XP · mejor racha {player.bestStreak}</span>
+        </div>
+        <ul className="badge-grid">
+          {BADGES.map((badge) => {
+            const unlocked = player.unlockedBadges.includes(badge.id)
+            return (
+              <li key={badge.id} className={`badge-card ${unlocked ? 'is-unlocked' : 'is-locked'}`}>
+                <span className="badge-icon" aria-hidden="true">{unlocked ? badge.icon : '🔒'}</span>
+                <strong>{badge.name}</strong>
+                <small>{unlocked ? '¡Conseguida!' : badge.hint}</small>
+              </li>
+            )
+          })}
+        </ul>
+        <button className="button button-primary" type="button" onClick={onTrainWeakest}>
+          🎯 Entrenar mi tema más débil ahora ({topicLabels[weakestTopic(report.topics)]}) <span aria-hidden="true">→</span>
+        </button>
+      </article>
 
       <div className="progress-content-grid">
         <article className="progress-topic-panel glass-panel">
